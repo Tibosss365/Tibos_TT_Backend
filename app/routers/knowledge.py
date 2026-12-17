@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import hashlib
 import math
+from datetime import datetime, timezone
+from html import escape
 from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import get_current_user
 from app.database import get_db
+from app.models.ticket import Ticket, TicketTimeline, TimelineType
 from app.models.user import User, UserRole
 from app.schemas.knowledge import (
     ArticleCreate, ArticleListOut, ArticleOut, ArticleUpdate,
@@ -21,6 +25,11 @@ from app.schemas.knowledge import (
 )
 from app.services import knowledge_service as svc
 from app.services import search_service as search_svc
+from app.services import article_suggestions as suggestions
+from app.services import microsoft_articles
+from app.services.account_owner_service import owner_emails
+from app.services.email_sender import send_ticket_email
+from app.services.frt_service import maybe_stamp_first_response
 
 router = APIRouter(prefix="/kb", tags=["knowledge"])
 
@@ -411,3 +420,96 @@ async def submit_feedback(
     ip = request.client.host if request.client else "unknown"
     ip_hash = hashlib.sha256(ip.encode()).hexdigest()
     return await svc.submit_feedback(db, article_id, data, user_id=current_user.id, ip_hash=ip_hash)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUGGESTED ARTICLES ON A TICKET
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def _ticket_or_404(db: AsyncSession, ticket_id: UUID) -> Ticket:
+    ticket = (await db.execute(
+        select(Ticket).where(Ticket.id == ticket_id, Ticket.is_deleted.is_(False))
+    )).scalar_one_or_none()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    return ticket
+
+
+@router.get("/tickets/{ticket_id}/suggestions")
+async def suggested_articles(
+    ticket_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(_require_agent),
+):
+    ticket = await _ticket_or_404(db, ticket_id)
+    return await suggestions.suggest(db, ticket.subject, user.role, ticket_id=ticket.id)
+
+
+@router.get("/suggestions")
+async def suggestions_for_subject(
+    subject: str = Query(..., min_length=3, max_length=300),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """While a ticket is being written (end users only get public articles)."""
+    return await suggestions.suggest(db, subject, user.role)
+
+
+@router.post("/import-microsoft")
+async def import_microsoft_articles(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(_require_admin),
+):
+    return {"added": await microsoft_articles.add_missing(db, user.id)}
+
+
+@router.post("/tickets/{ticket_id}/articles/{article_id}/send")
+async def send_article_to_customer(
+    ticket_id: UUID,
+    article_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(_require_agent),
+):
+    """Email a public article to the ticket's requester. The text itself is sent,
+    so it can be read without a helpdesk login."""
+    ticket = await _ticket_or_404(db, ticket_id)
+    article = await svc.get_article(db, article_id, ["public"])
+    if not article or article.status != "published":
+        raise HTTPException(status_code=400, detail="Only published public articles can be sent to a customer")
+    if not ticket.email:
+        raise HTTPException(status_code=400, detail="This ticket has no customer email address")
+    text = next((t for t in article.translations if t.language == "en"), None)
+    if not text:
+        raise HTTPException(status_code=400, detail="This article has no English text")
+
+    # An outside help page is sent as a link (anyone can open it); our own article as its text.
+    if article.reference_url and article.reference_url.startswith("https://"):
+        guide = (f"<p>{escape(text.content)}</p>"
+                 f"<p><a href='{escape(article.reference_url)}'>{escape(article.reference_url)}</a></p>")
+    else:
+        guide = f"<div style='white-space:pre-wrap'>{escape(text.content)}</div>"
+    body = (
+        f"<p>Hi <strong>{escape(ticket.submitter_name or '')}</strong>,</p>"
+        f"<p>This guide may help with your ticket <strong>{escape(ticket.subject)}</strong>:</p>"
+        f"<h3 style='margin:16px 0 8px'>{escape(text.title)}</h3>"
+        f"{guide}"
+        f"<p>If it does not solve the problem, just reply to this email.</p>"
+    )
+    subject = f"[{ticket.ticket_id}] {text.title}"
+    cc = owner_emails(ticket.owners, exclude=ticket.email)
+    message_id = await send_ticket_email(
+        db, ticket, to_email=ticket.email, subject=subject, body_html=body,
+        action_label="Help Article", in_reply_to=ticket.email_thread_id,
+        references=ticket.email_thread_id, assignee_name=user.name, cc=cc,
+    )
+    if not message_id:
+        raise HTTPException(status_code=502, detail="The email could not be sent. Check the outbound email settings.")
+
+    db.add(TicketTimeline(
+        ticket_id=ticket.id, type=TimelineType.email_out, text=body, author_id=user.id,
+        email_from=f"{user.name} (Helpdesk)", email_to=ticket.email,
+        email_cc=", ".join(cc) if cc else None, email_subject=subject,
+    ))
+    ticket.updated_at = datetime.now(timezone.utc)
+    await maybe_stamp_first_response(ticket, user.id, db)
+    return {"sent_to": ticket.email}
