@@ -13,8 +13,24 @@ from app.models.user import UserRole
 # Words found in nearly every ticket subject; on their own they say nothing.
 _GENERIC = frozenset(
     "unable issue issues problem error errors working work not cannot can user users request "
-    "help need please new the and for with from after when not able getting since today yesterday morning microsoft office365 365 set app".split()
+    "help need please new the and for with from after when not able getting since today yesterday morning microsoft office365 365 set app fwd".split()
 )
+# Spelling pairs that the search treats as different words (licence/license).
+_US = {"licence": "license", "licences": "licenses", "customise": "customize", "enrolment": "enrollment"}
+_UK = {v: k for k, v in _US.items()}
+
+
+def _forms(word: str) -> set[str]:
+    """The word in both spellings."""
+    w = word.lower()
+    return {w, _US.get(w, w), _UK.get(_US.get(w, w), w)}
+
+
+def _any_of(words) -> object:
+    """A search that matches if any one of the words does."""
+    return cast(func.replace(cast(func.plainto_tsquery("english", " ".join(words)), Text), "&", "|"), TSQUERY)
+
+
 # Also an everyday word ("office printer"): counts only together with a second word.
 _WEAK = frozenset({"office", "receive", "received", "receiving"})
 # "1. do this", "2) do that", "- another", "• and so on"
@@ -70,24 +86,22 @@ async def suggest(db: AsyncSession, subject: str, role: UserRole, ticket_id: UUI
     if words and len(rows) < limit:
         # Any of the words may match (the article search box needs all of them,
         # which a whole ticket subject almost never does). Title hits rank highest.
-        query = cast(
-            func.replace(cast(func.plainto_tsquery("english", " ".join(words)), Text), "&", "|"), TSQUERY,
-        )
+        concepts = {}                      # "licence" and "license" are one idea, not two matches
+        for w in words[:12]:
+            concepts.setdefault(_US.get(w.lower(), w.lower()), set()).update(_forms(w))
+        query = _any_of(sorted(set().union(*concepts.values())))
         document = func.setweight(func.to_tsvector("english", KBArticleTranslation.title), literal_column("'A'")).op("||")(
             func.setweight(func.to_tsvector("english", func.coalesce(KBArticleTranslation.content, "")), literal_column("'D'"))
         )
         # One stray word in the text is not enough: the title must match, or two words must.
-        strong = " ".join(w for w in words if w.lower() not in _WEAK)
-        title_hit = func.to_tsvector("english", KBArticleTranslation.title).op("@@")(
-            cast(func.replace(cast(func.plainto_tsquery("english", strong), Text), "&", "|"), TSQUERY)
-        )
+        strong = sorted(set().union(*(f for key, f in concepts.items() if key not in _WEAK)) or {""})
+        title_hit = func.to_tsvector("english", KBArticleTranslation.title).op("@@")(_any_of(strong))
         words_hit = sum(
-            cast(document.op("@@")(func.plainto_tsquery("english", w)), Integer)
-            for w in {w.lower() for w in words[:12]}
+            cast(document.op("@@")(_any_of(sorted(forms))), Integer) for forms in concepts.values()
         )
         found = (await db.execute(
             base.where(document.op("@@")(query), or_(title_hit, words_hit >= 2))
-            .order_by(func.ts_rank(document, query).desc(), KBArticle.view_count.desc())
+            .order_by(words_hit.desc(), func.ts_rank(document, query).desc(), KBArticle.view_count.desc())
             .limit(limit + len(rows))
         )).all()
         seen: set[UUID] = {r.id for r in rows}
